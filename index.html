@@ -293,7 +293,7 @@
   <script>
     /**
      * PTT // 02 — Walkie-Talkie WebRTC + Firebase RTDB (Trickle ICE / ETag Floor Control)
-     * - Señalización atómica Non-Trickle ICE vía fetch REST (sin PeerJS ni SDK pesados).
+     * - Señalización Trickle ICE vía Firebase REST (sin PeerJS ni SDK pesados).
      * - Control de turno en tiempo real (EventSource SSE + polling de respaldo).
      * - Desbloqueo estricto de AudioContext y <audio> para iOS Safari y Android Chrome.
      */
@@ -391,6 +391,24 @@
       btnMuteRx: document.getElementById('btn-mute-rx'),
       remoteAudio: document.getElementById('remoteAudio')
     };
+
+    // Diagnóstico de arranque: permite distinguir un fallo de JavaScript
+    // de un fallo posterior de permisos, Firebase o WebRTC.
+    window.addEventListener('error', (event) => {
+      console.error('Error de ejecución PTT:', event.error || event.message);
+      if (el.diagText) setDiagnostic(`Error interno de JavaScript: ${event.message || 'revisa la consola'}`, 'error');
+    });
+    window.addEventListener('unhandledrejection', (event) => {
+      console.error('Promesa rechazada PTT:', event.reason);
+      if (el.diagText) setDiagnostic(`Error inesperado: ${event.reason?.message || event.reason || 'operación fallida'}`, 'error');
+    });
+    document.addEventListener('click', (event) => {
+      const button = event.target.closest('button');
+      if (!button) return;
+      if (button.id === 'btn-create') setDiagnostic('Iniciando creación · comprobando micrófono y Firebase...');
+      if (button.id === 'btn-join') setDiagnostic('Iniciando unión · comprobando código, micrófono y Firebase...');
+      if (button.id === 'btn-test-hw') setDiagnostic('Prueba iniciada · solicitando acceso al micrófono...');
+    }, true);
 
     // ==========================================
     // 1. MOTOR DE AUDIO SINTETIZADO Y DESBLOQUEO iOS
@@ -823,7 +841,7 @@
     }
 
     // ==========================================
-    // 6. WEBRTC NATIVO CON NON-TRICKLE ICE
+    // 6. WEBRTC NATIVO CON TRICKLE ICE
     // ==========================================
     function setupPeerConnection() {
       if (state.pc) {
@@ -1295,7 +1313,7 @@
       window.history.replaceState({}, '', url);
 
       if (resetDiag) {
-        setDiagnostic('Listo · Firebase RTDB conectado');
+        setDiagnostic(`Aplicación iniciada · ${window.isSecureContext ? 'contexto seguro' : 'contexto no seguro'}. Lista para probar.`, window.isSecureContext ? 'normal' : 'error');
       }
       renderState('SETUP');
     }
