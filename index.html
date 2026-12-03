@@ -180,8 +180,8 @@
           <input
             id="input-code"
             type="text"
-            maxlength="4"
-            placeholder="7K2P"
+            maxlength="8"
+            placeholder="7K2P9M"
             autocomplete="off"
             autocorrect="off"
             autocapitalize="characters"
@@ -292,7 +292,7 @@
 
   <script>
     /**
-     * PTT // 01 — Walkie-Talkie WebRTC Nativo + Firebase Realtime Database REST API
+     * PTT // 02 — Walkie-Talkie WebRTC + Firebase RTDB (Trickle ICE / ETag Floor Control)
      * - Señalización atómica Non-Trickle ICE vía fetch REST (sin PeerJS ni SDK pesados).
      * - Control de turno en tiempo real (EventSource SSE + polling de respaldo).
      * - Desbloqueo estricto de AudioContext y <audio> para iOS Safari y Android Chrome.
@@ -338,6 +338,17 @@
       sseSource: null,
       answerPollTimer: null,
       talkingPollTimer: null,
+      candidatePollTimer: null,
+      txHeartbeatTimer: null,
+      localCandidatesQueue: [],
+      roomReady: false,
+      seenRemoteCandidates: new Set(),
+      candidatePollBusy: false,
+      floorClaimed: false,
+      floorToken: null,
+      txStarting: false,
+      pttHeld: false,
+      reconnectTimer: null,
       animFrameId: null,
       roomCode: '',
       myRole: '', // 'host' | 'guest'
@@ -508,8 +519,10 @@
       // Excluye caracteres ambiguos: 0, O, 1, I
       const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
       let code = '';
-      for (let i = 0; i < 4; i++) {
-        code += chars.charAt(Math.floor(Math.random() * chars.length));
+      const random = new Uint32Array(6);
+      crypto.getRandomValues(random);
+      for (let i = 0; i < 6; i++) {
+        code += chars.charAt(random[i] % chars.length);
       }
       return code;
     }
@@ -687,6 +700,9 @@
     // 4. CAPTURA DE MICRÓFONO Y DESBLOQUEO iOS
     // ==========================================
     async function acquireMicrophone() {
+      if (!window.isSecureContext || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        throw new Error('El micrófono requiere HTTPS y un navegador compatible. Abre el proyecto desde un sitio seguro.');
+      }
       // 1. Desbloquear AudioContext y <audio> inmediatamente en el clic del usuario
       SoundEngine.unlock();
       try {
@@ -732,55 +748,96 @@
     // ==========================================
     // 5. FIREBASE REST API HELPERS
     // ==========================================
-    async function fbRequest(path, method = 'GET', body = null) {
-      const opts = {
-        method,
-        headers: { 'Content-Type': 'application/json' }
-      };
-      if (body !== null) {
-        opts.body = JSON.stringify(body);
-      }
-      const res = await fetch(`${DB_URL}${path}`, opts);
-      if (!res.ok) {
-        if (res.status === 401 || res.status === 403) {
-          throw new Error('Firebase bloqueó el acceso (revisa que Realtime Database esté en modo prueba).');
+    async function fbRequest(path, method = 'GET', body = null, extraHeaders = {}) {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 10000);
+      try {
+        const opts = {
+          method,
+          headers: { 'Content-Type': 'application/json', ...extraHeaders },
+          signal: controller.signal
+        };
+        if (body !== null) opts.body = JSON.stringify(body);
+        const res = await fetch(`${DB_URL}${path}`, opts);
+        if (!res.ok) {
+          if (res.status === 401 || res.status === 403) {
+            throw new Error('Firebase bloqueó el acceso. Revisa las reglas y la autenticación de Realtime Database.');
+          }
+          const error = new Error(`Error de Firebase (${res.status})`);
+          error.status = res.status;
+          throw error;
         }
-        throw new Error(`Error de red Firebase (${res.status})`);
+        return res.status === 204 ? null : await res.json();
+      } catch (err) {
+        if (err.name === 'AbortError') throw new Error('Firebase tardó demasiado en responder.');
+        throw err;
+      } finally {
+        clearTimeout(timeout);
       }
-      return res.json();
+    }
+
+    async function publishLocalCandidate(candidate) {
+      if (!state.roomCode || !state.myRole || !state.roomReady) {
+        state.localCandidatesQueue.push(candidate);
+        return;
+      }
+      try {
+        await fbRequest(`/rooms/${state.roomCode}/candidates/${state.myRole}.json`, 'POST', candidate);
+      } catch (err) {
+        console.warn('No se pudo publicar candidato ICE:', err);
+      }
+    }
+
+    async function flushLocalCandidates() {
+      if (!state.roomReady || !state.localCandidatesQueue.length) return;
+      const queued = state.localCandidatesQueue.splice(0);
+      for (const candidate of queued) await publishLocalCandidate(candidate);
+    }
+
+    function startCandidateListener() {
+      clearInterval(state.candidatePollTimer);
+      state.seenRemoteCandidates = new Set();
+      const remoteRole = state.myRole === 'host' ? 'guest' : 'host';
+      state.candidatePollTimer = setInterval(async () => {
+        if (!state.pc || !state.pc.remoteDescription || state.candidatePollBusy) return;
+        state.candidatePollBusy = true;
+        try {
+          const candidates = await fbRequest(`/rooms/${state.roomCode}/candidates/${remoteRole}.json`, 'GET');
+          if (candidates && typeof candidates === 'object') {
+            for (const [key, candidate] of Object.entries(candidates)) {
+              if (!candidate || state.seenRemoteCandidates.has(key)) continue;
+              state.seenRemoteCandidates.add(key);
+              try {
+                await state.pc.addIceCandidate(new RTCIceCandidate(candidate));
+              } catch (err) {
+                console.warn('Candidato ICE remoto rechazado:', err);
+              }
+            }
+          }
+        } catch (err) {
+          console.warn('Error consultando candidatos ICE:', err);
+        } finally {
+          state.candidatePollBusy = false;
+        }
+      }, 900);
     }
 
     // ==========================================
     // 6. WEBRTC NATIVO CON NON-TRICKLE ICE
     // ==========================================
-    function waitForIceGathering(pc, timeoutMs = 1500) {
-      return new Promise((resolve) => {
-        if (pc.iceGatheringState === 'complete') {
-          resolve();
-          return;
-        }
-        const timer = setTimeout(() => {
-          pc.removeEventListener('icegatheringstatechange', onStateChange);
-          resolve();
-        }, timeoutMs);
-
-        function onStateChange() {
-          if (pc.iceGatheringState === 'complete') {
-            clearTimeout(timer);
-            pc.removeEventListener('icegatheringstatechange', onStateChange);
-            resolve();
-          }
-        }
-        pc.addEventListener('icegatheringstatechange', onStateChange);
-      });
-    }
-
     function setupPeerConnection() {
       if (state.pc) {
         state.pc.close();
       }
       const pc = new RTCPeerConnection(RTC_CONFIG);
       state.pc = pc;
+
+      // ICE Trickle: cada candidato se publica conforme aparece, sin esperar a que termine toda la recolección.
+      pc.onicecandidate = (event) => {
+        if (event.candidate) {
+          publishLocalCandidate(event.candidate.toJSON ? event.candidate.toJSON() : event.candidate);
+        }
+      };
 
       // Añadir pista de audio local (silenciada por defecto)
       state.localStream.getTracks().forEach((track) => {
@@ -794,9 +851,11 @@
         state.remoteStream = remoteStream;
 
         el.remoteAudio.srcObject = remoteStream;
+        el.remoteAudio.autoplay = true;
+        el.remoteAudio.playsInline = true;
         el.remoteAudio.muted = state.rxMuted;
         el.remoteAudio.play().catch(() => {
-          setDiagnostic('Toca la pantalla para activar el sonido entrante', 'error');
+          setDiagnostic('El navegador bloqueó el audio. Toca la pantalla una vez para activarlo.', 'error');
         });
 
         try {
@@ -822,14 +881,21 @@
           renderState(state.isReceiving ? 'RX' : (state.isTransmitting ? 'TX' : 'READY'));
         } else if (iceState === 'checking') {
           setDiagnostic('Negociando ruta de red (ICE)...');
-        } else if (iceState === 'disconnected' || iceState === 'failed') {
+        } else if (iceState === 'disconnected') {
+          setDiagnostic('Conexión inestable · intentando recuperar audio...', 'error');
+          clearTimeout(state.reconnectTimer);
+          state.reconnectTimer = setTimeout(async () => {
+            if (state.pc && state.pc.iceConnectionState === 'disconnected') {
+              setDiagnostic('La conexión sigue inestable. Si no se recupera, sal y vuelve a unirte al canal.', 'error');
+            }
+          }, 2500);
+        } else if (iceState === 'failed') {
           state.isConnected = false;
           state.isReceiving = false;
           forceReleaseTx();
-          setDiagnostic('Se perdió la conexión de audio con el compañero', 'error');
-          if (state.myRole === 'host') {
-            renderState('WAITING');
-          }
+          setDiagnostic('Falló la ruta ICE. La red puede requerir un servidor TURN válido.', 'error');
+          // La recuperación ICE completa requiere renegociar SDP en ambos extremos.
+          // Se evita crear una oferta local que el otro extremo nunca recibiría.
         }
       };
 
@@ -864,9 +930,7 @@
         const offer = await pc.createOffer();
         await pc.setLocalDescription(offer);
 
-        // Esperar hasta 1.5s para empaquetar candidatos ICE dentro del Offer
-        await waitForIceGathering(pc, 1500);
-
+        // Publicar SDP inicial; los candidatos ICE se envían por separado (Trickle ICE).
         await fbRequest(`/rooms/${code}.json`, 'PUT', {
           offer: {
             type: pc.localDescription.type,
@@ -877,6 +941,8 @@
           talking: null,
           updatedAt: Date.now()
         });
+        state.roomReady = true;
+        await flushLocalCandidates();
 
         setDiagnostic(`1. Mic OK → 2. Canal ${code} listo → 3. Esperando compañero...`, 'ok');
 
@@ -893,6 +959,7 @@
               setDiagnostic('Compañero detectado · Enlazando audio...');
               renderState('CONNECTING');
               await pc.setRemoteDescription(new RTCSessionDescription(answer));
+              startCandidateListener();
             }
           } catch (e) {}
         }, 900);
@@ -905,8 +972,8 @@
 
     async function joinChannel(rawCode) {
       const code = rawCode.trim().toUpperCase();
-      if (code.length !== 4) {
-        setDiagnostic('Ingresa un código válido de 4 caracteres', 'error');
+      if (code.length < 4 || code.length > 8) {
+        setDiagnostic('Ingresa un código válido de 4 a 8 caracteres', 'error');
         el.inputCode.focus();
         return;
       }
@@ -942,9 +1009,7 @@
         const answer = await pc.createAnswer();
         await pc.setLocalDescription(answer);
 
-        // Esperar hasta 1.5s para empaquetar candidatos ICE dentro del Answer
-        await waitForIceGathering(pc, 1500);
-
+        // El Answer se publica inmediatamente; ICE Trickle enviará los candidatos por separado.
         await fbRequest(`/rooms/${code}.json`, 'PATCH', {
           answer: {
             type: pc.localDescription.type,
@@ -953,7 +1018,9 @@
           state: 'connected',
           updatedAt: Date.now()
         });
-
+        state.roomReady = true;
+        await flushLocalCandidates();
+        startCandidateListener();
         startFloorControlListener(code);
 
       } catch (err) {
@@ -967,58 +1034,136 @@
     // ==========================================
     function handleTalkingUpdate(talkingData) {
       if (!state.roomCode) return;
+      const isFresh = talkingData && typeof talkingData === 'object' &&
+        talkingData.by && Number.isFinite(Number(talkingData.at)) &&
+        Date.now() - Number(talkingData.at) < 12000;
+      const remoteTalking = isFresh && talkingData.by !== state.myRole;
 
-      // Expiración automática de turno tras 15s por seguridad si alguien pierde señal
-      const isValidTalk =
-        talkingData &&
-        typeof talkingData === 'object' &&
-        talkingData.by &&
-        Date.now() - (talkingData.at || 0) < 15000;
-
-      if (isValidTalk && talkingData.by !== state.myRole) {
+      if (remoteTalking) {
+        if (state.isTransmitting) forceReleaseTx(false);
         if (!state.isReceiving) {
-          if (state.isTransmitting) forceReleaseTx(false);
           state.isReceiving = true;
           SoundEngine.txStart();
           renderState('RX');
         }
-      } else {
-        if (state.isReceiving) {
-          state.isReceiving = false;
-          SoundEngine.rogerBeep();
-          renderState(state.isConnected ? 'READY' : 'WAITING');
-        }
+      } else if (state.isReceiving) {
+        state.isReceiving = false;
+        SoundEngine.rogerBeep();
+        renderState(state.isConnected ? 'READY' : 'WAITING');
       }
+    }
+
+    async function getFloorWithEtag() {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 7000);
+      try {
+        const res = await fetch(`${DB_URL}/rooms/${state.roomCode}/talking.json`, {
+          headers: { 'X-Firebase-ETag': 'true' },
+          signal: controller.signal
+        });
+        if (!res.ok) throw new Error(`Firebase (${res.status})`);
+        return { value: await res.json(), etag: res.headers.get('ETag') || 'null_etag' };
+      } finally {
+        clearTimeout(timeout);
+      }
+    }
+
+    async function claimFloor() {
+      const current = await getFloorWithEtag();
+      const busy = current.value && current.value.by &&
+        Date.now() - Number(current.value.at || 0) < 12000 &&
+        current.value.by !== state.myRole;
+      if (busy) return false;
+
+      state.floorToken = crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`;
+      const res = await fetch(`${DB_URL}/rooms/${state.roomCode}/talking.json`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', 'if-match': current.etag },
+        body: JSON.stringify({ by: state.myRole, token: state.floorToken, at: Date.now() })
+      });
+      if (res.status === 412) { state.floorToken = null; return false; }
+      if (!res.ok) throw new Error(`No se pudo reservar el turno (${res.status})`);
+      state.floorClaimed = true;
+      return true;
+    }
+
+    async function releaseFloor() {
+      clearInterval(state.txHeartbeatTimer);
+      state.txHeartbeatTimer = null;
+      if (!state.roomCode || !state.floorClaimed) return;
+      const roomCode = state.roomCode;
+      const role = state.myRole;
+      const token = state.floorToken;
+      state.floorClaimed = false;
+      try {
+        const res = await fetch(`${DB_URL}/rooms/${roomCode}/talking.json`, {
+          headers: { 'X-Firebase-ETag': 'true' }
+        });
+        if (!res.ok) return;
+        const currentValue = await res.json();
+        const etag = res.headers.get('ETag') || 'null_etag';
+        if (currentValue && currentValue.by === role && currentValue.token === token) {
+          await fetch(`${DB_URL}/rooms/${roomCode}/talking.json`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json', 'if-match': etag },
+            body: 'null'
+          });
+        }
+      } catch (err) {
+        console.warn('No se pudo liberar el turno:', err);
+      } finally {
+        if (state.floorToken === token) state.floorToken = null;
+      }
+    }
+
+    function startFloorHeartbeat() {
+      clearInterval(state.txHeartbeatTimer);
+      state.txHeartbeatTimer = setInterval(async () => {
+        if (!state.isTransmitting || !state.floorClaimed) return;
+        try {
+          const current = await getFloorWithEtag();
+          if (!current.value || current.value.by !== state.myRole ||
+              current.value.token !== state.floorToken) {
+            forceReleaseTx(false);
+            setDiagnostic('Se perdió el turno de transmisión. Vuelve a mantener PTT.', 'error');
+            return;
+          }
+          const res = await fetch(`${DB_URL}/rooms/${state.roomCode}/talking.json`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json', 'if-match': current.etag },
+            body: JSON.stringify({ by: state.myRole, token: state.floorToken, at: Date.now() })
+          });
+          if (res.status === 412) {
+            forceReleaseTx(false);
+            setDiagnostic('Otro dispositivo tomó el canal.', 'error');
+          }
+        } catch (err) {
+          console.warn('Error renovando turno:', err);
+        }
+      }, 4000);
     }
 
     function startFloorControlListener(code) {
       stopFloorControlListener();
-
-      // 1. EventSource SSE nativo contra Firebase REST API (latencia < 100ms)
       try {
         const sse = new EventSource(`${DB_URL}/rooms/${code}/talking.json`);
         state.sseSource = sse;
-
         const onSseEvent = (event) => {
           try {
             const parsed = JSON.parse(event.data);
-            if (parsed && 'data' in parsed) {
-              handleTalkingUpdate(parsed.data);
-            }
+            if (parsed && 'data' in parsed) handleTalkingUpdate(parsed.data);
           } catch (e) {}
         };
-
         sse.addEventListener('put', onSseEvent);
         sse.addEventListener('patch', onSseEvent);
       } catch (e) {}
 
-      // 2. Polling de respaldo cada 600ms (útil en redes móviles donde SSE se suspende)
       state.talkingPollTimer = setInterval(async () => {
         try {
           const talking = await fbRequest(`/rooms/${code}/talking.json`, 'GET');
           handleTalkingUpdate(talking);
         } catch (e) {}
-      }, 600);
+      }, 900);
     }
 
     function stopFloorControlListener() {
@@ -1028,71 +1173,94 @@
       }
       clearInterval(state.talkingPollTimer);
       clearInterval(state.answerPollTimer);
+      clearInterval(state.candidatePollTimer);
+      clearInterval(state.txHeartbeatTimer);
+      clearTimeout(state.reconnectTimer);
     }
 
-    // ==========================================
     // 9. CONTROL TÁCTIL PUSH-TO-TALK (PTT)
     // ==========================================
-    function beginTx(e) {
+    async function beginTx(e) {
       if (e) e.preventDefault();
       const canTransmit = state.isConnected || state.loopbackEnabled;
-      if (!canTransmit || state.isTransmitting || !state.localAudioTrack) return;
-
-      // Si el otro usuario está hablando, vibrar y emitir tono de ocupado
+      if (!canTransmit || state.isTransmitting || state.txStarting || !state.localAudioTrack) return;
       if (state.isReceiving) {
         SoundEngine.busyBuzz();
         if (navigator.vibrate) navigator.vibrate([40, 30, 40]);
         return;
       }
 
+      state.txStarting = true;
       SoundEngine.unlock();
-      if (el.remoteAudio.srcObject && el.remoteAudio.paused) {
-        el.remoteAudio.play().catch(() => {});
-      }
-
-      state.isTransmitting = true;
-      state.localAudioTrack.enabled = true;
-
-      if (navigator.vibrate) navigator.vibrate(35);
-      SoundEngine.txStart();
-      renderState('TX');
-
-      if (state.roomCode && state.isConnected) {
-        fbRequest(`/rooms/${state.roomCode}.json`, 'PATCH', {
-          talking: { by: state.myRole, at: Date.now() }
-        }).catch(() => {});
+      try {
+        if (state.roomCode && state.isConnected) {
+          const claimed = await claimFloor();
+          if (!claimed) {
+            SoundEngine.busyBuzz();
+            setDiagnostic('Canal ocupado · espera a que termine la transmisión', 'error');
+            return;
+          }
+          if (!state.pttHeld) {
+            await releaseFloor();
+            return;
+          }
+        }
+        if (el.remoteAudio.srcObject && el.remoteAudio.paused) {
+          el.remoteAudio.play().catch(() => {});
+        }
+        state.isTransmitting = true;
+        state.localAudioTrack.enabled = true;
+        if (navigator.vibrate) navigator.vibrate(35);
+        SoundEngine.txStart();
+        renderState('TX');
+        if (state.floorClaimed) startFloorHeartbeat();
+      } catch (err) {
+        setDiagnostic(`No se pudo tomar el canal: ${err.message}`, 'error');
+      } finally {
+        state.txStarting = false;
       }
     }
 
     function endTx(e) {
       if (e) e.preventDefault();
-      if (!state.isTransmitting) return;
+      state.pttHeld = false;
+      if (!state.isTransmitting && !state.txStarting) return;
       forceReleaseTx(true);
       SoundEngine.rogerBeep();
       if (navigator.vibrate) navigator.vibrate([20, 25, 20]);
-
-      if (state.isConnected) {
-        renderState(state.isReceiving ? 'RX' : 'READY');
-      } else {
-        renderState('WAITING');
-      }
+      renderState(state.isConnected ? 'READY' : 'WAITING');
     }
 
     function forceReleaseTx(notifyFirebase = true) {
       state.isTransmitting = false;
-      if (state.localAudioTrack) {
-        state.localAudioTrack.enabled = false;
-      }
-      if (notifyFirebase && state.roomCode) {
-        fbRequest(`/rooms/${state.roomCode}.json`, 'PATCH', {
-          talking: null
-        }).catch(() => {});
+      state.txStarting = false;
+      if (state.localAudioTrack) state.localAudioTrack.enabled = false;
+      if (notifyFirebase) releaseFloor();
+      else {
+        clearInterval(state.txHeartbeatTimer);
+        state.txHeartbeatTimer = null;
+        state.floorClaimed = false;
+        state.floorToken = null;
       }
     }
 
     function leaveSession(resetDiag = true) {
       forceReleaseTx(true);
       stopFloorControlListener();
+      state.roomReady = false;
+      state.localCandidatesQueue = [];
+      state.seenRemoteCandidates.clear();
+      if (el.remoteAudio) {
+        el.remoteAudio.pause();
+        el.remoteAudio.srcObject = null;
+      }
+      if (state.audioCtx && state.audioCtx.state !== 'closed') {
+        try { state.audioCtx.close(); } catch (e) {}
+      }
+      state.audioCtx = null;
+      state.localAnalyser = null;
+      state.remoteAnalyser = null;
+      state.loopbackGain = null;
 
       if (state.animFrameId) cancelAnimationFrame(state.animFrameId);
       if (state.pc) {
@@ -1117,6 +1285,10 @@
       el.btnLoopback.classList.remove('text-[#FF4D00]', 'border-[#FF4D00]/50');
       state.roomCode = '';
       state.myRole = '';
+      state.floorClaimed = false;
+      state.floorToken = null;
+      state.txStarting = false;
+      state.pttHeld = false;
 
       const url = new URL(window.location.href);
       url.searchParams.delete('room');
@@ -1137,6 +1309,9 @@
       joinChannel(el.inputCode.value);
     });
 
+    el.inputCode.addEventListener('input', () => {
+      el.inputCode.value = el.inputCode.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
+    });
     el.inputCode.addEventListener('keyup', (e) => {
       if (e.key === 'Enter') el.btnJoin.click();
     });
@@ -1184,13 +1359,20 @@
     el.btnLeave.addEventListener('click', () => leaveSession(true));
 
     // Eventos táctiles y de puntero para PTT
-    el.btnPtt.addEventListener('pointerdown', beginTx);
+    el.btnPtt.addEventListener('pointerdown', (e) => {
+      state.pttHeld = true;
+      try { el.btnPtt.setPointerCapture(e.pointerId); } catch (err) {}
+      beginTx(e);
+    });
     el.btnPtt.addEventListener('pointerup', endTx);
-    el.btnPtt.addEventListener('pointerleave', endTx);
+    el.btnPtt.addEventListener('lostpointercapture', endTx);
     el.btnPtt.addEventListener('pointercancel', endTx);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState !== 'visible' && (state.isTransmitting || state.txStarting)) endTx();
+    });
     el.btnPtt.addEventListener('contextmenu', (e) => e.preventDefault());
     window.addEventListener('blur', () => {
-      if (state.isTransmitting) endTx();
+      if (state.isTransmitting || state.txStarting) endTx();
     });
 
     el.btnToggleSfx.addEventListener('click', () => {
@@ -1222,8 +1404,14 @@
       document.body.removeChild(temp);
     }
 
-    el.btnCopy.addEventListener('click', () => {
-      if (state.roomCode) copyTextFallback(state.roomCode, `Código ${state.roomCode} copiado al portapapeles`);
+    el.btnCopy.addEventListener('click', async () => {
+      if (!state.roomCode) return;
+      try {
+        await navigator.clipboard.writeText(state.roomCode);
+        setDiagnostic(`Código ${state.roomCode} copiado al portapapeles`, 'ok');
+      } catch (e) {
+        copyTextFallback(state.roomCode, `Código ${state.roomCode} copiado al portapapeles`);
+      }
     });
 
     el.btnShare.addEventListener('click', async () => {
@@ -1248,7 +1436,7 @@
     window.addEventListener('DOMContentLoaded', () => {
       const params = new URLSearchParams(window.location.search);
       const roomParam = params.get('room');
-      if (roomParam && roomParam.trim().length === 4) {
+      if (roomParam && roomParam.trim().length >= 4 && roomParam.trim().length <= 8) {
         el.inputCode.value = roomParam.trim().toUpperCase();
         setDiagnostic(`Canal ${el.inputCode.value} detectado · Pulsa UNIRSE`, 'ok');
       }
